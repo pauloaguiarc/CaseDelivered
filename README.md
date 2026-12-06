@@ -18,7 +18,7 @@ Open http://localhost:3000. Set `PORT` to use another port.
 npm test
 ```
 
-The 10 tests drive the whole API: sign-up, a Transact locker request, the courier board, GPS checks at pickup and drop-off, live location privacy, the PIN handoff, ratings, points, strikes and restrictions, no-shows, auto-release of abandoned jobs, and the locker timer.
+The 11 tests drive the whole API: sign-up (including in production mode), a Transact locker request, the courier board, GPS checks at pickup and drop-off, live location privacy, the PIN handoff, ratings, points, strikes and restrictions, no-shows, auto-release of abandoned jobs, and the locker timer.
 
 ### Demo accounts (local dev only)
 
@@ -29,7 +29,7 @@ On first run, with an empty database, the server creates two verified accounts a
 | `alex.demo@case.edu` | requester with an open Transact locker request | `demo-pass-1` |
 | `sam.demo@case.edu` | courier | `demo-pass-1` |
 
-Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo data. In production (`NODE_ENV=production`) no demo data is created and sign-up codes are not shown on screen.
+Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo data. In production (`NODE_ENV=production`, which Render sets automatically) no demo data is created.
 
 ### Settings
 
@@ -37,6 +37,7 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
 | `ALLOWED_EMAIL_DOMAINS` | `case.edu` | Who can sign up (comma-separated) |
+| `HIDE_SIGNUP_CODES` | off | Set to `1` once an email provider sends the codes. Until then the code is shown on the sign-up screen, or nobody could sign up |
 | `REQUIRE_COURIER_LOCATION` | on | Set to `0` to let couriers pick up and arrive without sharing GPS (for testing on a computer without location) |
 | `NO_SHOW_MINUTES` | `10` | How long a courier waits at the drop-off before they can report a no-show |
 | `STALE_ACCEPT_MINUTES` | `45` | An accepted job not picked up by then goes back on the board, and the courier is penalised |
@@ -48,9 +49,7 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
    - **Build command:** `npm install` (there are no dependencies; it just completes the step)
    - **Start command:** `npm start`
    - Node version comes from `.node-version` (`24.x`, the newest Node 24). Node 22.13 or newer is required for the built-in SQLite.
-3. Environment variables:
-   - `SEED_DEMO` = `0`, so the demo accounts (whose password is in this README) aren't created on a public server.
-   - Leave `NODE_ENV` **unset** while testing. In production mode the sign-up code is hidden, and since no email is sent yet, nobody could finish signing up.
+3. Environment variables: none are needed. Render sets `NODE_ENV=production` itself, which turns on `Secure` cookies and skips the demo accounts. Sign-up codes are still shown on screen, because no email is sent yet.
 4. Render gives you an `https://….onrender.com` address, so GPS and installing the app work on phones.
 
 **Free instance caveat:** Render's free web services spin down after 15 minutes without traffic and have no persistent disk, so the SQLite file is **wiped on every spin-down, restart and deploy**. Accounts and orders disappear. That's fine for a single test session, but for anything longer either:
@@ -73,7 +72,7 @@ It follows the system's light or dark mode.
 
 ## What it does
 
-**Accounts.** Only `@case.edu` emails can sign up. Sign-up sends a 6-digit code. No email provider is wired up yet: in dev the code appears on screen and in the server console.
+**Accounts.** Only `@case.edu` emails can sign up. Sign-up asks for a 6-digit code. No email provider is wired up yet, so the code appears on the sign-up screen and in the server log. That means the code doesn't yet prove the person owns the address: anyone can sign up with any `@case.edu` address. Fine for testing with friends, not for a launch (see campus single sign-on below).
 
 **Requesting.** Two kinds of request:
 

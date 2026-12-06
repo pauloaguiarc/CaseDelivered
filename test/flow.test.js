@@ -46,6 +46,20 @@ test('only university emails can sign up', async () => {
   assert.match(r.data.error, /case\.edu/);
 });
 
+test('sign-up works in production mode (Render sets NODE_ENV=production) while no email is sent', async () => {
+  const prod = createApp({ dbFile: ':memory:', production: true, log: () => {} });
+  await new Promise((r) => prod.server.listen(0, r));
+  try {
+    const url = `http://127.0.0.1:${prod.server.address().port}`;
+    const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'CaseDelivered' };
+    const s = await (await fetch(url + '/api/auth/signup', { method: 'POST', headers, body: JSON.stringify({ name: 'P Q', email: 'pq@case.edu', password: 'longenough1' }) })).json();
+    assert.match(s.devCode, /^\d{6}$/);
+    const v = await fetch(url + '/api/auth/verify', { method: 'POST', headers, body: JSON.stringify({ email: 'pq@case.edu', code: s.devCode }) });
+    assert.equal(v.status, 200);
+    assert.match(v.headers.get('set-cookie'), /Secure/, 'production cookies are https-only');
+  } finally { prod.close(); }
+});
+
 test('state-changing calls need the CSRF header', async () => {
   const c = client();
   const r = await c('POST', '/api/auth/login', { email: 'a@case.edu', password: 'x' }, {});

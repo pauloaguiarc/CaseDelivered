@@ -452,8 +452,8 @@ function renderAuth() {
                 <label for="password">Password</label><input id="password" type="password" autocomplete="${mode === 'signup' ? 'new-password' : 'current-password'}" minlength="8" required>
                 ${mode === 'signup' ? '<div class="hint">Only @case.edu addresses can join, so everyone here is part of the university.</div>' : ''}` : `
                 <h1>Check your email</h1>
-                <p class="sub">We sent a 6-digit code to <strong>${esc(pendingEmail)}</strong>.</p>
-                ${devCode ? `<div class="notice navy">${icon('alert')}<span>Dev mode: no email is sent. Your code is <strong>${esc(devCode)}</strong>.</span></div>` : ''}
+                <p class="sub">${devCode ? 'Enter the 6-digit code for' : 'We sent a 6-digit code to'} <strong>${esc(pendingEmail)}</strong>.</p>
+                ${devCode ? `<div class="notice navy">${icon('alert')}<span>Email isn't set up yet, so here is your code: <strong>${esc(devCode)}</strong></span></div>` : ''}
                 <label for="code">Verification code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>`}
               <button class="btn btn-block" type="submit">${mode === 'login' ? 'Log in' : mode === 'signup' ? 'Create account' : 'Verify and continue'}</button>
               <div class="error" id="authErr"></div>

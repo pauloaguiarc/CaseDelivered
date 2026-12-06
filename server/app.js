@@ -76,6 +76,9 @@ export function createApp({
   production = process.env.NODE_ENV === 'production',
   allowedDomains = (process.env.ALLOWED_EMAIL_DOMAINS || 'case.edu').split(',').map((d) => d.trim().toLowerCase()).filter(Boolean),
   secureCookies = production,
+  // No email provider is connected yet, so the sign-up code is shown on screen. Set HIDE_SIGNUP_CODES=1
+  // only once real emails are sent; until then hiding it makes sign-up impossible.
+  showSignupCodes = process.env.HIDE_SIGNUP_CODES !== '1',
   log = console.log,
   requireLocation = process.env.REQUIRE_COURIER_LOCATION !== '0', // couriers must share GPS while on a job
   noShowMinutes = Number(process.env.NO_SHOW_MINUTES || 10),       // wait at drop-off before reporting a no-show
@@ -294,9 +297,10 @@ export function createApp({
     else q('INSERT INTO users (email, name, pass_hash) VALUES (?, ?, ?)').run(email, name, hashPassword(password));
     const code = randomDigits(6);
     q('INSERT OR REPLACE INTO verify_codes (email, code, attempts, expires_at) VALUES (?, ?, 0, ?)').run(email, code, now() + 15 * 60 * 1000);
-    // No mail is sent yet: production needs an email provider or, better, campus single sign-on.
+    // No mail is sent yet: the code goes back to the page (and the server log). Real verification needs an
+    // email provider or, better, campus single sign-on.
     log(`[verify] code for ${email}: ${code}`);
-    return { ok: true, email, ...(production ? {} : { devCode: code }) };
+    return { ok: true, email, ...(showSignupCodes ? { devCode: code } : {}) };
   }, { auth: false });
 
   route('POST', '/api/auth/verify', ({ body, res }) => {
