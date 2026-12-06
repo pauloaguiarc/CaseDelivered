@@ -41,6 +41,22 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
 | `NO_SHOW_MINUTES` | `10` | How long a courier waits at the drop-off before they can report a no-show |
 | `STALE_ACCEPT_MINUTES` | `45` | An accepted job not picked up by then goes back on the board, and the courier is penalised |
 
+## Deploy on Render
+
+1. On Render: **New → Web Service**, then pick this GitHub repository.
+2. Settings:
+   - **Build command:** `npm install` (there are no dependencies; it just completes the step)
+   - **Start command:** `npm start`
+   - Node version comes from `.node-version` (Node 24). Node 22.13 or newer is required for the built-in SQLite.
+3. Environment variables:
+   - `SEED_DEMO` = `0`, so the demo accounts (whose password is in this README) aren't created on a public server.
+   - Leave `NODE_ENV` **unset** while testing. In production mode the sign-up code is hidden, and since no email is sent yet, nobody could finish signing up.
+4. Render gives you an `https://….onrender.com` address, so GPS and installing the app work on phones.
+
+**Free instance caveat:** Render's free web services spin down after 15 minutes without traffic and have no persistent disk, so the SQLite file is **wiped on every spin-down, restart and deploy**. Accounts and orders disappear. That's fine for a single test session, but for anything longer either:
+- use a paid instance with a **persistent disk** mounted at, say, `/var/data`, and set `DB_FILE=/var/data/casedelivered.db`, or
+- move the data to Postgres (Render has a free Postgres tier). That needs a database rewrite in `server/db.js`.
+
 ## Phone and computer
 
 It is one web app with two layouts:
