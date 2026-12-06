@@ -1,24 +1,50 @@
 // Campus geography: where food comes from (venues) and where it goes (zones).
 //
-// Coordinates are APPROXIMATE, zone-level points, good enough to rank jobs and
-// estimate walking time. They are not a map. Check and correct them (and the
-// venue list) against the real campus before anyone relies on the numbers.
+// Venue list follows CWRU Dining's campus-locations page and the Transact Mobile Ordering page
+// (checked 2026-12-05). Coordinates are APPROXIMATE, area-level points: good enough to rank jobs,
+// estimate walking time and sanity-check a courier's GPS, not a map. Correct them on site.
+
+const AREA = {
+  north:   { lat: 41.5136, lng: -81.6056 },   // North Residential Village
+  central: { lat: 41.5083, lng: -81.6085 },   // Tinkham Veale / Thwing
+  quad:    { lat: 41.5027, lng: -81.6077 },   // Main Quad / Tomlinson
+  south:   { lat: 41.5007, lng: -81.6028 },   // South Residential Village
+  health:  { lat: 41.5043, lng: -81.6060 },   // Health Sciences (BRB)
+  west:    { lat: 41.5022, lng: -81.6215 },   // Health Education Campus
+  ksl:     { lat: 41.5072, lng: -81.6096 },
+};
+
+const v = (id, name, area, areaKey, extra = {}) => ({ id, name, area, ...AREA[areaKey], mobileOrder: true, pickup: 'counter', ...extra });
 
 export const VENUES = [
-  {
-    id: 'den',
-    name: 'The Den',
-    area: 'Location to confirm',
-    lat: 41.5083, lng: -81.6085,
-    mobileOrder: true,
-    pickup: 'locker',
-    verify: true, // seen in a Mobile/Web Order screenshot; its building is not confirmed
-  },
-  { id: 'leutner', name: 'Leutner Commons', area: 'North Residential Village', lat: 41.5134, lng: -81.6052, mobileOrder: true, pickup: 'counter' },
-  { id: 'fribley', name: 'Fribley Commons', area: 'South Residential Village', lat: 41.5009, lng: -81.6026, mobileOrder: true, pickup: 'counter' },
-  { id: 'tink', name: 'Tinkham Veale University Center', area: 'Tink food court', lat: 41.5083, lng: -81.6085, mobileOrder: true, pickup: 'counter' },
-  { id: 'ksl', name: 'Kelvin Smith Library café', area: 'KSL', lat: 41.5072, lng: -81.6096, mobileOrder: false, pickup: 'counter' },
-  { id: 'uptown', name: 'Uptown restaurants', area: 'Euclid Ave', lat: 41.5099, lng: -81.6045, mobileOrder: false, pickup: 'counter' },
+  // North Campus
+  v('den', 'The Den by Denny\'s', 'North Campus', 'north', { pickup: 'locker', lockerHoldMin: 15 }),
+  v('knightbytes', 'Knight Bytes', 'North Campus', 'north'),
+  v('spartie', 'Spartie Mart / Fujisan', 'North Campus', 'north'),
+  v('leutner', 'Leutner Commons', 'North Campus', 'north', { note: 'Mobile ordering late night only' }),
+  // Central Campus
+  v('tvuc-dunkin', 'Dunkin\' (Tink)', 'Central Campus', 'central'),
+  v('tvuc-choolaah', 'Choolaah (Tink)', 'Central Campus', 'central'),
+  v('tvuc-med23', 'Med23 (Tink)', 'Central Campus', 'central'),
+  v('tvuc-pk', 'PK@CWRU (Tink)', 'Central Campus', 'central'),
+  v('jolly', 'The Jolly Scholar', 'Central Campus', 'central'),
+  v('jollys-pizza', 'Jolly\'s Pizza', 'Central Campus', 'central'),
+  // Main Quad
+  v('tom-subway', 'Subway (Tomlinson)', 'Main Quad', 'quad'),
+  v('tom-taco', 'Local Taco (Tomlinson)', 'Main Quad', 'quad'),
+  v('tom-ramen', 'The Ramen Bar (Tomlinson)', 'Main Quad', 'quad'),
+  // South Campus
+  v('carlton-honey', 'Carlton Hot Honey', 'South Campus', 'south'),
+  v('elephant', 'Elephant Step Inn @ Fribley', 'South Campus', 'south'),
+  v('southside', 'Southside Scholar @ Carlton', 'South Campus', 'south'),
+  v('fribley', 'Fribley Commons', 'South Campus', 'south', { note: 'Mobile ordering late night only' }),
+  // Health Sciences and West Campus
+  v('brb-starbucks', 'Starbucks (BRB)', 'Health Sciences', 'health'),
+  v('hec-kitchen', 'HEC Kitchen', 'West Campus', 'west'),
+  v('press', 'Press & Bakery', 'West Campus', 'west'),
+  // No mobile ordering: courier buys it
+  v('ksl', 'Cramelot Café (KSL)', 'Kelvin Smith Library', 'ksl', { mobileOrder: false }),
+  v('nrv-starbucks', 'Starbucks at NRV', 'North Campus', 'north', { mobileOrder: false }),
 ];
 
 export const ZONES = [
@@ -33,13 +59,14 @@ export const ZONES = [
   { id: 'hec', name: 'Health Education Campus', lat: 41.5022, lng: -81.6215 },
 ];
 
-export const venueById = (id) => VENUES.find((v) => v.id === id) || null;
+export const venueById = (id) => VENUES.find((x) => x.id === id) || null;
 export const zoneById = (id) => ZONES.find((z) => z.id === id) || null;
 
 const WALK_M_PER_MIN = 80;   // ~4.8 km/h
 const PATH_FACTOR = 1.3;     // paths are not straight lines
 
-function metres(a, b) {
+/** Straight-line distance in metres between two {lat, lng}. */
+export function metres(a, b) {
   const R = 6371000;
   const rad = (d) => (d * Math.PI) / 180;
   const dLat = rad(b.lat - a.lat);

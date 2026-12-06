@@ -3,8 +3,9 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { openDb, tx } from './db.js';
-import { VENUES, ZONES, venueById, zoneById, walkMinutes, suggestFeeCents } from './campus.js';
+import { openDb } from './db.js';
+import { VENUES, ZONES, venueById, zoneById, walkMinutes, suggestFeeCents, metres } from './campus.js';
+import { award, revoke, summary, RULES, LEVELS, RESTRICT_STRIKES } from './reputation.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const SESSION_COOKIE = 'cd_session';
@@ -13,6 +14,12 @@ const MAX_BODY = 2 * 1024 * 1024;
 const MAX_IMAGE_CHARS = 1_500_000;
 const MAX_ACTIVE_JOBS = 3;           // a courier may batch up to 3 deliveries
 const ACTIVE = ['accepted', 'picked_up', 'arrived'];
+const MIN = 60 * 1000;
+const NEAR_M = 400;                  // GPS + approximate campus points: generous radius for "near"
+const LOCATION_FRESH_MS = 2 * MIN;   // a pickup/arrival needs a GPS fix this recent
+const PING_MIN_GAP_MS = 4000;        // ignore pings closer together than this
+const PING_KEEP_DAYS = 7;
+const tsMs = (sqlTs) => (sqlTs ? Date.parse(sqlTs.replace(' ', 'T') + 'Z') : null);
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -70,6 +77,10 @@ export function createApp({
   allowedDomains = (process.env.ALLOWED_EMAIL_DOMAINS || 'case.edu').split(',').map((d) => d.trim().toLowerCase()).filter(Boolean),
   secureCookies = production,
   log = console.log,
+  requireLocation = process.env.REQUIRE_COURIER_LOCATION !== '0', // couriers must share GPS while on a job
+  noShowMinutes = Number(process.env.NO_SHOW_MINUTES || 10),       // wait at drop-off before reporting a no-show
+  staleAcceptMinutes = Number(process.env.STALE_ACCEPT_MINUTES || 45), // accepted but not picked up → auto-release
+  releaseGraceMinutes = 3,
 } = {}) {
   const db = openDb(dbFile);
   const q = (sql) => db.prepare(sql);
@@ -89,6 +100,22 @@ export function createApp({
     push(order.requester_id, 'order', { id: order.id });
     if (order.courier_id) push(order.courier_id, 'order', { id: order.id });
   }
+  // Every minute: hand back jobs accepted but never picked up, and forget old GPS points.
+  function sweep() {
+    const cutoff = new Date(now() - staleAcceptMinutes * MIN).toISOString().replace('T', ' ').slice(0, 19);
+    for (const o of q("SELECT * FROM orders WHERE status = 'accepted' AND accepted_at < ?").all(cutoff)) {
+      q("UPDATE orders SET courier_id = NULL, status = 'open', accepted_at = NULL WHERE id = ?").run(o.id);
+      award(db, o.courier_id, o.id, 'abandoned');
+      systemMessage(o.id, o.courier_id, `The courier didn't pick this up within ${staleAcceptMinutes} minutes, so it's open again.`);
+      push(o.courier_id, 'order', { id: o.id });
+      push(o.requester_id, 'order', { id: o.id });
+      pushBoard();
+    }
+    q('DELETE FROM courier_pings WHERE at < ?').run(now() - PING_KEEP_DAYS * 864e5);
+  }
+  const sweeper = setInterval(sweep, MIN);
+  sweeper.unref();
+
   const heartbeat = setInterval(() => {
     for (const set of streams.values()) for (const res of set) res.write(': ping\n\n');
   }, 25000);
@@ -128,12 +155,18 @@ export function createApp({
     const u = q('SELECT * FROM users WHERE id = ?').get(id);
     if (!u) return null;
     const delivered = q("SELECT COUNT(*) n FROM orders WHERE courier_id = ? AND status = 'delivered'").get(id).n;
+    const rep = summary(db, id);
     const out = {
       id: u.id,
       name: full ? u.name : u.name.split(/\s+/)[0],
       rating: ratingOf(id),
       deliveries: delivered,
       vehicle: u.courier_vehicle,
+      level: rep.level,
+      points: rep.points,
+      standing: rep.standing,
+      courierReliability: rep.courierReliability,
+      requesterReliability: rep.requesterReliability,
     };
     if (full) { out.phone = u.phone; out.payHandle = u.pay_handle; }
     return out;
@@ -146,6 +179,7 @@ export function createApp({
       courierVehicle: u.courier_vehicle, courierBio: u.courier_bio,
       onDuty: !!u.on_duty, dutyZone: u.duty_zone,
       rating: ratingOf(u.id),
+      reputation: summary(db, u.id, { history: true }),
       stats: {
         delivered: q("SELECT COUNT(*) n FROM orders WHERE courier_id = ? AND status = 'delivered'").get(u.id).n,
         received: q("SELECT COUNT(*) n FROM orders WHERE requester_id = ? AND status = 'delivered'").get(u.id).n,
@@ -173,7 +207,8 @@ export function createApp({
       id: o.id, status: o.status, source: o.source,
       venueId: o.venue_id, ...placeNames(o),
       moOrderNumber: o.source === 'mobile_order' ? (party ? o.mo_order_number : `…${o.mo_order_number.slice(-3)}`) : '',
-      moPickup: o.mo_pickup, moReady: !!o.mo_ready,
+      moPickup: o.mo_pickup, moReady: !!o.mo_ready, moReadyAt: o.mo_ready_at,
+      lockerHoldMin: venueById(o.venue_id)?.lockerHoldMin || null,
       items: o.items, estCostCents: o.est_cost_cents,
       dropoffZone: o.dropoff_zone,
       deliverBy: o.deliver_by, feeCents: o.fee_cents,
@@ -193,6 +228,13 @@ export function createApp({
       v.hasReceipt = !!o.receipt_image;
     }
     if (isRequester) v.handoffPin = o.handoff_pin;
+    if (party) {
+      v.pickupDistM = o.pickup_dist_m;
+      v.arriveDistM = o.arrive_dist_m;
+      // Live courier position: only to the two parties, only while the job is active.
+      if (o.courier_id && ACTIVE.includes(o.status)) v.courierLocation = lastPing(o.courier_id, 10 * MIN);
+      if (o.status === 'arrived') v.noShowAllowedAt = tsMs(o.arrived_at) + noShowMinutes * MIN;
+    }
     if (withThread && party) {
       v.messages = q('SELECT m.id, m.body, m.system, m.created_at createdAt, m.user_id userId FROM messages m WHERE order_id = ? ORDER BY m.id').all(o.id);
       v.myRating = q('SELECT stars, comment FROM ratings WHERE order_id = ? AND rater_id = ?').get(o.id, viewer.id) || null;
@@ -209,6 +251,21 @@ export function createApp({
     const o = loadOrder(id);
     if (o.requester_id !== user.id && o.courier_id !== user.id) fail(404, 'Order not found');
     return o;
+  }
+  function lastPing(courierId, maxAgeMs) {
+    const p = q('SELECT lat, lng, accuracy, at FROM courier_pings WHERE courier_id = ? ORDER BY at DESC LIMIT 1').get(courierId);
+    return p && now() - p.at <= maxAgeMs ? p : null;
+  }
+  /** Distance from the courier's fresh GPS fix to a place; fails if location is required and missing. */
+  function checkNear(user, place, what) {
+    const p = lastPing(user.id, LOCATION_FRESH_MS);
+    if (!p) {
+      if (requireLocation) fail(428, 'Turn on location sharing first: couriers share their location while delivering.');
+      return null;
+    }
+    const d = place ? Math.round(metres(p, place)) : null;
+    if (d != null && d > NEAR_M * 2.5 && requireLocation) fail(409, `Your location is about ${d} m from ${what}. Get closer and try again.`);
+    return d;
   }
   function systemMessage(orderId, userId, body) {
     q('INSERT INTO messages (order_id, user_id, body, system) VALUES (?, ?, ?, 1)').run(orderId, userId, body);
@@ -297,7 +354,11 @@ export function createApp({
   });
 
   // campus data + quote
-  route('GET', '/api/campus', () => ({ venues: VENUES, zones: ZONES, maxActiveJobs: MAX_ACTIVE_JOBS }), { auth: false });
+  route('GET', '/api/campus', () => ({
+    venues: VENUES, zones: ZONES, maxActiveJobs: MAX_ACTIVE_JOBS,
+    reputation: { rules: RULES, levels: LEVELS, restrictStrikes: RESTRICT_STRIKES },
+    requireLocation, noShowMinutes, staleAcceptMinutes,
+  }), { auth: false });
   route('GET', '/api/quote', ({ query }) => {
     const minutes = walkMinutes(venueById(query.get('venue')), zoneById(query.get('zone')));
     return { walkMin: minutes, suggestedFeeCents: suggestFeeCents(minutes ?? 8) };
@@ -334,7 +395,10 @@ export function createApp({
     const deliverBy = str(body.deliverBy, { max: 40, name: 'Deliver by' });
 
     const active = q("SELECT COUNT(*) n FROM orders WHERE requester_id = ? AND status IN ('open','accepted','picked_up','arrived')").get(user.id).n;
-    if (active >= 3) fail(409, 'You already have 3 active requests. Finish or cancel one first.');
+    const maxRequests = summary(db, user.id).standing === 'restricted' ? 1 : 3;
+    if (active >= maxRequests) fail(409, maxRequests === 1
+      ? 'Your account has too many recent strikes, so you can have only 1 active request at a time.'
+      : 'You already have 3 active requests. Finish or cancel one first.');
 
     const r = q(`INSERT INTO orders (requester_id, source, venue_id, venue_other, mo_order_number, mo_pickup, pickup_code, receipt_image,
       items, est_cost_cents, dropoff_zone, dropoff_building, dropoff_notes, deliver_by, fee_cents, handoff_pin)
@@ -400,6 +464,7 @@ export function createApp({
   route('POST', '/api/orders/:id/accept', ({ user, params }) => {
     const o = loadOrder(params.id);
     if (o.requester_id === user.id) fail(400, "You can't deliver your own request");
+    if (summary(db, user.id).standing === 'restricted') fail(403, `You have ${RESTRICT_STRIKES}+ strikes in the last 30 days, so you can't accept jobs right now. Strikes expire after 30 days.`);
     const active = q(`SELECT COUNT(*) n FROM orders WHERE courier_id = ? AND status IN ('accepted','picked_up','arrived')`).get(user.id).n;
     if (active >= MAX_ACTIVE_JOBS) fail(409, `You can carry at most ${MAX_ACTIVE_JOBS} deliveries at once`);
     const r = q("UPDATE orders SET courier_id = ?, status = 'accepted', accepted_at = ? WHERE id = ? AND status = 'open'").run(user.id, sqlNow(), o.id);
@@ -414,7 +479,9 @@ export function createApp({
     const o = loadParty(params.id, user);
     if (o.courier_id !== user.id) fail(403, 'Only the courier can hand a job back');
     if (o.status !== 'accepted') fail(409, 'You can only hand back a job before picking it up');
+    const late = now() - tsMs(o.accepted_at) > releaseGraceMinutes * MIN;
     q("UPDATE orders SET courier_id = NULL, status = 'open', accepted_at = NULL WHERE id = ?").run(o.id);
+    if (late) award(db, user.id, o.id, 'late_release');
     systemMessage(o.id, user.id, 'The courier handed this job back. It is open for someone else.');
     push(o.requester_id, 'order', { id: o.id }); pushBoard();
     return orderView(loadOrder(o.id), user);
@@ -425,27 +492,61 @@ export function createApp({
     if (o.requester_id !== user.id) fail(403, 'Only the requester can mark the order ready');
     if (o.source !== 'mobile_order') fail(400, 'Only Mobile/Web Order requests have a ready status');
     const ready = body.ready === false ? 0 : 1;
-    q('UPDATE orders SET mo_ready = ? WHERE id = ?').run(ready, o.id);
+    q('UPDATE orders SET mo_ready = ?, mo_ready_at = ? WHERE id = ?').run(ready, ready ? now() : null, o.id);
     if (ready) systemMessage(o.id, user.id, 'Mobile/Web Order says the food is READY for pickup.');
     const fresh = loadOrder(o.id);
     pushOrder(fresh); if (fresh.status === 'open') pushBoard();
     return orderView(fresh, user);
   });
 
-  function courierStep(from, to, col, note) {
+  function courierStep(from, to, col, note, near) {
     return ({ user, params }) => {
       const o = loadParty(params.id, user);
       if (o.courier_id !== user.id) fail(403, 'Only the courier can do that');
       if (!from.includes(o.status)) fail(409, `This order is ${o.status.replace('_', ' ')}`);
-      q(`UPDATE orders SET status = ?, ${col} = ? WHERE id = ?`).run(to, sqlNow(), o.id);
+      const [place, label, distCol] = near(o);
+      const dist = checkNear(user, place, label);
+      q(`UPDATE orders SET status = ?, ${col} = ?, ${distCol} = ? WHERE id = ?`).run(to, sqlNow(), dist, o.id);
       systemMessage(o.id, user.id, note);
       const fresh = loadOrder(o.id);
       pushOrder(fresh);
       return orderView(fresh, user);
     };
   }
-  route('POST', '/api/orders/:id/pickup', courierStep(['accepted'], 'picked_up', 'picked_at', 'Picked up. On the way.'));
-  route('POST', '/api/orders/:id/arrive', courierStep(['picked_up'], 'arrived', 'arrived_at', "I'm at the drop-off. Have your 4-digit handoff PIN ready."));
+  route('POST', '/api/orders/:id/pickup', courierStep(['accepted'], 'picked_up', 'picked_at', 'Picked up. On the way.',
+    (o) => [venueById(o.venue_id), placeNames(o).venueName, 'pickup_dist_m']));
+  route('POST', '/api/orders/:id/arrive', courierStep(['picked_up'], 'arrived', 'arrived_at', "I'm at the drop-off. Have your 4-digit handoff PIN ready.",
+    (o) => [zoneById(o.dropoff_zone), 'the drop-off', 'arrive_dist_m']));
+
+  route('POST', '/api/orders/:id/no-show', ({ user, params }) => {
+    const o = loadParty(params.id, user);
+    if (o.courier_id !== user.id) fail(403, 'Only the courier can report a no-show');
+    if (o.status !== 'arrived') fail(409, 'Tap "I\'m at the drop-off" first');
+    const waited = now() - tsMs(o.arrived_at);
+    if (waited < noShowMinutes * MIN) fail(409, `Wait ${noShowMinutes} minutes at the drop-off before reporting a no-show (${Math.ceil((noShowMinutes * MIN - waited) / MIN)} min left).`);
+    checkNear(user, zoneById(o.dropoff_zone), 'the drop-off');
+    q("UPDATE orders SET status = 'no_show', no_show_at = ? WHERE id = ?").run(sqlNow(), o.id);
+    award(db, o.requester_id, o.id, 'no_show');
+    award(db, user.id, o.id, 'no_show_comp');
+    systemMessage(o.id, user.id, `The courier waited ${Math.round(waited / MIN)} minutes at the drop-off and reported a no-show.`);
+    const fresh = loadOrder(o.id);
+    pushOrder(fresh);
+    return orderView(fresh, user);
+  });
+
+  // Courier GPS: accepted only while the courier has an active job, never otherwise.
+  route('POST', '/api/location', ({ user, body }) => {
+    const lat = Number(body.lat), lng = Number(body.lng), accuracy = Math.max(0, Number(body.accuracy) || 0);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) fail(400, 'Bad coordinates');
+    const jobs = q(`SELECT * FROM orders WHERE courier_id = ? AND status IN ('accepted','picked_up','arrived')`).all(user.id);
+    if (!jobs.length) return { ok: true, tracking: false };
+    const last = q('SELECT lat, lng, at FROM courier_pings WHERE courier_id = ? ORDER BY at DESC LIMIT 1').get(user.id);
+    if (!last || now() - last.at >= PING_MIN_GAP_MS || metres(last, { lat, lng }) > 20) {
+      q('INSERT INTO courier_pings (courier_id, lat, lng, accuracy, at) VALUES (?, ?, ?, ?, ?)').run(user.id, lat, lng, accuracy, now());
+      for (const o of jobs) push(o.requester_id, 'location', { orderId: o.id, lat, lng, accuracy, at: now() });
+    }
+    return { ok: true, tracking: true };
+  });
 
   route('POST', '/api/orders/:id/deliver', ({ user, params, body }) => {
     const o = loadParty(params.id, user);
@@ -459,6 +560,9 @@ export function createApp({
       }
     } else if (o.requester_id !== user.id) fail(403, 'Not your order');
     q("UPDATE orders SET status = 'delivered', delivered_at = ? WHERE id = ?").run(sqlNow(), o.id);
+    award(db, o.courier_id, o.id, 'delivered');
+    if (now() - tsMs(o.accepted_at) <= 30 * MIN) award(db, o.courier_id, o.id, 'fast_delivery');
+    award(db, o.requester_id, o.id, 'received');
     systemMessage(o.id, user.id, 'Delivered. Thanks! Please rate each other.');
     const fresh = loadOrder(o.id);
     pushOrder(fresh);
@@ -470,6 +574,7 @@ export function createApp({
     if (o.requester_id !== user.id) fail(403, 'Only the requester can cancel. Couriers can hand the job back instead.');
     if (!['open', 'accepted'].includes(o.status)) fail(409, 'The courier already has the food; message them instead.');
     q("UPDATE orders SET status = 'cancelled', cancelled_at = ?, cancel_reason = ? WHERE id = ?").run(sqlNow(), str(body.reason, { max: 200 }), o.id);
+    if (o.status === 'accepted') award(db, user.id, o.id, 'late_cancel');
     const fresh = loadOrder(o.id);
     pushOrder(fresh); pushBoard();
     return orderView(fresh, user);
@@ -492,6 +597,9 @@ export function createApp({
     const ratee = user.id === o.requester_id ? o.courier_id : o.requester_id;
     q('INSERT OR REPLACE INTO ratings (order_id, rater_id, ratee_id, stars, comment) VALUES (?, ?, ?, ?, ?)')
       .run(o.id, user.id, ratee, stars, str(body.comment, { max: 300, name: 'Comment' }));
+    revoke(db, ratee, o.id, ['five_star', 'low_rating']);
+    if (stars === 5) award(db, ratee, o.id, 'five_star');
+    else if (stars <= 2) award(db, ratee, o.id, 'low_rating');
     pushOrder(o);
     return { ok: true };
   });
@@ -575,10 +683,11 @@ export function createApp({
 
   function close() {
     clearInterval(heartbeat);
+    clearInterval(sweeper);
     for (const set of streams.values()) for (const r of set) r.end();
     server.close();
     db.close();
   }
 
-  return { server, db, close, hashPassword };
+  return { server, db, close, hashPassword, sweep };
 }

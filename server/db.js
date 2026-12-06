@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS orders (
   id               INTEGER PRIMARY KEY,
   requester_id     INTEGER NOT NULL REFERENCES users(id),
   courier_id       INTEGER REFERENCES users(id),
-  status           TEXT NOT NULL DEFAULT 'open',  -- open | accepted | picked_up | arrived | delivered | cancelled
+  status           TEXT NOT NULL DEFAULT 'open',  -- open | accepted | picked_up | arrived | delivered | cancelled | no_show
   source           TEXT NOT NULL,                 -- mobile_order | courier_buys
   venue_id         TEXT NOT NULL,
   venue_other      TEXT NOT NULL DEFAULT '',
@@ -72,7 +72,6 @@ CREATE TABLE IF NOT EXISTS messages (
   order_id   INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
   user_id    INTEGER NOT NULL REFERENCES users(id),
   body       TEXT NOT NULL,
-  system     INTEGER NOT NULL DEFAULT 0,   -- 1 = automatic status note, not typed by a person
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -93,15 +92,46 @@ CREATE TABLE IF NOT EXISTS reports (
   body        TEXT NOT NULL,
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Reputation ledger: one row per reward or penalty (see reputation.js).
+CREATE TABLE IF NOT EXISTS rep_events (
+  id         INTEGER PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  order_id   INTEGER REFERENCES orders(id),
+  kind       TEXT NOT NULL,
+  points     INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (user_id, order_id, kind)
+);
+CREATE INDEX IF NOT EXISTS rep_user ON rep_events(user_id, created_at);
+
+-- Courier GPS trail, recorded only while the courier has an active job. Purged after 7 days.
+CREATE TABLE IF NOT EXISTS courier_pings (
+  id         INTEGER PRIMARY KEY,
+  courier_id INTEGER NOT NULL REFERENCES users(id),
+  lat        REAL NOT NULL,
+  lng        REAL NOT NULL,
+  accuracy   REAL NOT NULL DEFAULT 0,
+  at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pings_courier ON courier_pings(courier_id, at);
 `;
+
+// Columns added after the first release, added to older databases on open.
+const MIGRATIONS = [
+  ['messages', 'system', 'INTEGER NOT NULL DEFAULT 0'],
+  ['orders', 'mo_ready_at', 'INTEGER'],          // ms epoch when the food was marked ready
+  ['orders', 'pickup_dist_m', 'INTEGER'],        // courier GPS distance from the venue at pickup
+  ['orders', 'arrive_dist_m', 'INTEGER'],        // courier GPS distance from the drop-off at arrival
+  ['orders', 'no_show_at', 'TEXT'],
+];
 
 export function openDb(file = ':memory:') {
   const db = new DatabaseSync(file);
   if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
-  // Columns added after the first release: add them to older databases.
   const has = (table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
-  if (!has('messages', 'system')) db.exec('ALTER TABLE messages ADD COLUMN system INTEGER NOT NULL DEFAULT 0');
+  for (const [table, col, type] of MIGRATIONS) if (!has(table, col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
   return db;
 }
 
