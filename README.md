@@ -47,7 +47,7 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
 2. Settings:
    - **Build command:** `npm install` (there are no dependencies; it just completes the step)
    - **Start command:** `npm start`
-   - Node version comes from `.node-version` (Node 24). Node 22.13 or newer is required for the built-in SQLite.
+   - Node version comes from `.node-version` (`24.x`, the newest Node 24). Node 22.13 or newer is required for the built-in SQLite.
 3. Environment variables:
    - `SEED_DEMO` = `0`, so the demo accounts (whose password is in this README) aren't created on a public server.
    - Leave `NODE_ENV` **unset** while testing. In production mode the sign-up code is hidden, and since no email is sent yet, nobody could finish signing up.
