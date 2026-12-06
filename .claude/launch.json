@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "casedelivered",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--disable-warning=ExperimentalWarning", "server/index.js"],
+      "env": { "PORT": "3070" },
+      "port": 3070
+    }
+  ]
+}

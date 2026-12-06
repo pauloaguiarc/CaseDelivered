@@ -1,0 +1,9 @@
+{
+  "name": "CaseDelivered",
+  "short_name": "CaseDelivered",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#0a304e",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
