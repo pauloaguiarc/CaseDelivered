@@ -1,6 +1,6 @@
 // Service worker: makes CaseDelivered installable and lets the app shell open offline.
 // API calls are never cached: orders, locations and PINs always come fresh from the server.
-const CACHE = 'casedelivered-v2';
+const CACHE = 'casedelivered-v3';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/icon.svg', '/icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {

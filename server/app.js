@@ -4,7 +4,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { VENUES, ZONES, venueById, zoneById, walkMinutes, suggestFeeCents, metres } from './campus.js';
+import { VENUES, ZONES, CAMPUS_BOUNDS, venueById, zoneById, walkMinutes, suggestFeeCents, metres } from './campus.js';
 import { award, revoke, summary, RULES, LEVELS, RESTRICT_STRIKES } from './reputation.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -79,6 +79,10 @@ export function createApp({
   // No email provider is connected yet, so the sign-up code is shown on screen. Set HIDE_SIGNUP_CODES=1
   // only once real emails are sent; until then hiding it makes sign-up impossible.
   showSignupCodes = process.env.HIDE_SIGNUP_CODES !== '1',
+  // Google Maps (browser key, restrict it to your site's address in Google Cloud). Without one the app
+  // draws its own schematic campus map.
+  mapsKey = process.env.GOOGLE_MAPS_API_KEY || '',
+  mapId = process.env.GOOGLE_MAPS_MAP_ID || 'DEMO_MAP_ID',
   log = console.log,
   requireLocation = process.env.REQUIRE_COURIER_LOCATION !== '0', // couriers must share GPS while on a job
   noShowMinutes = Number(process.env.NO_SHOW_MINUTES || 10),       // wait at drop-off before reporting a no-show
@@ -362,6 +366,7 @@ export function createApp({
     venues: VENUES, zones: ZONES, maxActiveJobs: MAX_ACTIVE_JOBS,
     reputation: { rules: RULES, levels: LEVELS, restrictStrikes: RESTRICT_STRIKES },
     requireLocation, noShowMinutes, staleAcceptMinutes,
+    bounds: CAMPUS_BOUNDS, maps: mapsKey ? { key: mapsKey, mapId } : null,
   }), { auth: false });
   route('GET', '/api/quote', ({ query }) => {
     const minutes = walkMinutes(venueById(query.get('venue')), zoneById(query.get('zone')));

@@ -34,6 +34,10 @@ const P = {
   download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
   chat: '<path d="M4 5h16v11H8l-4 4z"/>',
   logout: '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>',
+  home: '<path d="M4 11l8-7 8 7M6 9.5V20h12V9.5"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  chev: '<path d="M9 6l6 6-6 6"/>',
+  down: '<path d="M6 9l6 6 6-6"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[name] || ''}</svg>`;
 
@@ -87,6 +91,18 @@ const initials = (name) => String(name || '?').split(/\s+/).filter(Boolean).slic
 const ratingText = (r) => (r?.avg ? `★ ${r.avg}` : 'New');
 const levelPill = (level) => (level ? `<span class="level ${esc(level)}">${esc(level)}</span>` : '');
 
+// Same walking model as the server (server/campus.js), for estimates on the client.
+const rad = (d) => (d * Math.PI) / 180;
+function metres(a, b) {
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+const walkMins = (a, b) => (a && b ? Math.max(1, Math.round((metres(a, b) * 1.3) / 80)) : null);
+const suggestFee = (min) => Math.max(200, Math.round((150 + 25 * (min || 0)) / 25) * 25);
+const zoneOf = (id) => state.campus.zones.find((z) => z.id === id);
+const clockIn = (min) => new Date(Date.now() + min * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const KIND = { coffee: '☕', pizza: '🍕', burger: '🍔', taco: '🌮', ramen: '🍜', sushi: '🍣', sandwich: '🥪', chicken: '🍗', indian: '🍛', bowls: '🥗', bakery: '🥐', market: '🛒', diner: '🍳', dining: '🍽️' };
+
 const AREA_COLORS = {
   'North Campus': '#2563eb', 'Central Campus': '#7c3aed', 'Main Quad': '#0d9488', 'South Campus': '#ea580c',
   'Health Sciences': '#db2777', 'West Campus': '#65a30d', 'Kelvin Smith Library': '#475569',
@@ -108,14 +124,6 @@ const STEPS = [
 ];
 const stepIndex = (s) => ({ open: 0, accepted: 1, picked_up: 2, arrived: 2, delivered: 3 }[s] ?? 0);
 
-function tracker(o) {
-  const idx = stepIndex(o.status);
-  return `<div class="tracker"><div class="bar" style="width:${idx * 25}%"></div>${STEPS.map((s, i) => `
-    <div class="step ${i < idx ? 'done' : i === idx ? 'now' : ''}">
-      <div class="dot">${icon(s.icon)}</div>
-      <div>${i === 2 && o.status === 'arrived' ? 'At drop-off' : s.label}</div>
-    </div>`).join('')}</div>`;
-}
 const miniTrack = (o) => `<div class="mini-track">${STEPS.map((_, i) => `<span class="${i <= stepIndex(o.status) ? 'on' : ''}"></span>`).join('')}</div>`;
 
 function headline(o) {
@@ -139,6 +147,24 @@ function statusBadge(o) {
 function lockerChip(o) {
   if (o.source !== 'mobile_order' || !o.moReadyAt || !o.lockerHoldMin || !['open', 'accepted'].includes(o.status)) return '';
   return `<span class="badge orange" data-deadline="${o.moReadyAt + o.lockerHoldMin * 60000}" data-kind="locker-chip">${icon('lock')} …</span>`;
+}
+
+/** Four-segment progress bar; the current segment animates while the order is live. */
+function segbar(o) {
+  const p = { open: 0, accepted: 1, picked_up: 2, arrived: 3, delivered: 4 }[o.status];
+  if (p == null) return '';
+  return `<div class="segbar">${[0, 1, 2, 3].map((i) => `<span class="${i < p ? 'done' : i === p ? 'now' : ''}"></span>`).join('')}</div>`;
+}
+/** Minutes until the food reaches the drop-off, from the courier's live position when there is one. */
+function eta(o) {
+  const v = venueOf(o.venueId), z = zoneOf(o.dropoffZone), c = o.courierLocation;
+  if (o.status === 'accepted') return c && v && z ? walkMins(c, v) + walkMins(v, z) + 2 : null;
+  if (o.status === 'picked_up') {
+    if (c && z) return walkMins(c, z);
+    if (o.pickedAt && o.walkMin) return Math.max(1, o.walkMin - Math.round((Date.now() - tsDate(o.pickedAt)) / 60000));
+    return o.walkMin || null;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- campus map (schematic, no tiles)
@@ -226,13 +252,124 @@ function campusMap({ venue, zone, courier, jobs = [], me, height = 300, width = 
   return out + '</svg>';
 }
 
+// ---------------------------------------------------------------- maps: Google Maps when a key is set, else the schematic SVG
+// A screen puts a placeholder in its HTML (mapSlot) and hydrateMaps() fills it after rendering.
+// Google maps are kept per key and moved into the new placeholder when a screen re-renders, so a
+// live update doesn't reload the map (every new map counts as a load on Google's bill).
+const maps = { status: 'idle', loading: null, pool: new Map(), specs: new Map() };
+
+function mapSlot(key, spec) {
+  maps.specs.set(key, spec);
+  return `<div class="map-slot" data-map="${esc(key)}"></div>`;
+}
+
+function loadGoogleMaps() {
+  if (maps.loading) return maps.loading;
+  maps.status = 'loading';
+  maps.loading = new Promise((resolve, reject) => {
+    window.gm_authFailure = () => mapsFailed('Google rejected the Maps API key');
+    window.__cdMapsReady = resolve;
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(state.campus.maps.key)}&v=weekly&loading=async&libraries=marker&callback=__cdMapsReady`;
+    s.async = true;
+    s.onerror = () => reject(new Error('Google Maps did not load'));
+    document.head.append(s);
+  }).then(() => { if (maps.status !== 'failed') maps.status = 'ready'; }, (e) => mapsFailed(e.message));
+  return maps.loading;
+}
+function mapsFailed(why) {
+  if (maps.status === 'failed') return;
+  console.warn('[maps] using the built-in campus map instead:', why);
+  maps.status = 'failed';
+  maps.pool.clear();
+  hydrateMaps();
+}
+
+async function hydrateMaps() {
+  if (!$$('.map-slot').length) return;
+  const google = !!state.campus.maps && maps.status !== 'failed';
+  if (google && maps.status !== 'ready') {
+    for (const el of $$('.map-slot')) if (!el.firstChild) el.classList.add('g', 'loading');
+    await loadGoogleMaps();
+    if (maps.status === 'ready') hydrateMaps();
+    return;
+  }
+  for (const el of $$('.map-slot')) {
+    const spec = maps.specs.get(el.dataset.map);
+    if (!spec) continue;
+    if (google) attachGoogleMap(el, el.dataset.map, spec);
+    else { el.classList.remove('g', 'loading'); el.innerHTML = campusMap(spec); }
+  }
+}
+
+const ll = (p) => ({ lat: p.lat, lng: p.lng });
+function attachGoogleMap(el, key, spec) {
+  let m = maps.pool.get(key);
+  if (!m) {
+    const div = document.createElement('div');
+    div.className = 'gmap';
+    const b = state.campus.bounds;
+    const opts = {
+      mapId: state.campus.maps.mapId,
+      center: { lat: (b.north + b.south) / 2, lng: (b.east + b.west) / 2 }, zoom: 15, minZoom: 14,
+      restriction: { latLngBounds: b, strictBounds: false },
+      disableDefaultUI: true, zoomControl: true, clickableIcons: false, gestureHandling: 'cooperative',
+    };
+    if (google.maps.ColorScheme) opts.colorScheme = google.maps.ColorScheme.FOLLOW_SYSTEM;
+    m = { div, map: new google.maps.Map(div, opts), overlays: [], fitKey: null };
+    maps.pool.set(key, m);
+    if (maps.pool.size > 4) maps.pool.delete(maps.pool.keys().next().value);
+  }
+  el.classList.add('g'); el.classList.remove('loading');
+  if (m.div.parentNode !== el) el.replaceChildren(m.div);
+  drawGoogleOverlays(m, spec);
+}
+
+function markerEl(cls, html) {
+  const d = document.createElement('div');
+  d.className = cls; d.innerHTML = html;
+  return d;
+}
+function drawGoogleOverlays(m, { venue, zone, courier, target, me, jobs = [] }) {
+  const { map } = m;
+  for (const o of m.overlays) { if (o instanceof google.maps.Polyline) o.setMap(null); else o.map = null; }
+  m.overlays = [];
+  const Marker = google.maps.marker.AdvancedMarkerElement;
+  const mark = (p, content, title, zIndex) => m.overlays.push(new Marker({ map, position: ll(p), content, title, zIndex }));
+  const dashed = (a, b, color) => m.overlays.push(new google.maps.Polyline({
+    map, path: [ll(a), ll(b)], strokeOpacity: 0,
+    icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.9, strokeColor: color, scale: 3 }, offset: '0', repeat: '13px' }],
+  }));
+  if (venue && zone) dashed(venue, zone, '#15507d');
+  if (courier && target) dashed(courier, target, '#0f8a5f');
+  for (const j of jobs) mark(j.venue, markerEl('gcluster', `<b>${j.count}</b><span>${esc(j.venue.name)}</span>`), j.venue.name, 2);
+  if (venue) mark(venue, markerEl('gpin pickup', `<span class="ic">${icon('bag')}</span><span>${esc(venue.name)}</span>`), 'Pickup', 3);
+  if (zone) mark(zone, markerEl('gpin drop', `<span class="ic">${icon('home')}</span><span>${esc(zone.name)}</span>`), 'Drop-off', 3);
+  if (me) mark(me, markerEl('gdot me', ''), 'You', 4);
+  if (courier) mark(courier, markerEl('gdot courier', ''), 'Courier', 5);
+
+  // Re-fit only when the places change, not on every courier ping (that would fight the user's panning).
+  const pts = [venue, zone, ...jobs.map((j) => j.venue)].filter(Boolean);
+  const fitKey = pts.map((p) => `${p.lat},${p.lng}`).join('|') || 'campus';
+  if (m.fitKey === fitKey) return;
+  m.fitKey = fitKey;
+  const all = [...pts, courier, me].filter(Boolean);
+  if (!all.length) { map.fitBounds(state.campus.bounds, 0); return; }
+  if (all.length === 1) { map.setCenter(ll(all[0])); map.setZoom(17); return; }
+  const bb = new google.maps.LatLngBounds();
+  all.forEach((p) => bb.extend(ll(p)));
+  map.fitBounds(bb, { top: 70, right: 50, bottom: 40, left: 50 });
+  google.maps.event.addListenerOnce(map, 'idle', () => { if (map.getZoom() > 17) map.setZoom(17); });
+}
+
 function orderMapHtml(o) {
   const venue = venueOf(o.venueId);
-  const zone = state.campus.zones.find((z) => z.id === o.dropoffZone);
+  const zone = zoneOf(o.dropoffZone);
   const c = o.courierLocation;
   const showCourier = c && ACTIVE.includes(o.status);
-  return `<div class="map">${campusMap({ venue, zone, courier: showCourier ? c : null, width: 640, height: 330 })}
-    <div class="legend"><span><i style="background:var(--accent)"></i>Pickup</span><span><i style="background:var(--navy)"></i>Drop-off</span>${showCourier ? '<span><i style="background:var(--green)"></i>Courier</span>' : ''}</div>
+  const spec = { venue, zone, courier: showCourier ? c : null, target: o.status === 'accepted' ? venue : zone, width: 480, height: 340 };
+  return `<div class="map">${mapSlot(`order:${o.id}`, spec)}
+    <div class="legend"><span><i style="background:var(--accent)"></i>Pickup</span><span><i style="background:#0a304e"></i>Drop-off</span>${showCourier ? '<span><i style="background:var(--green)"></i>Courier</span>' : ''}</div>
     ${showCourier ? `<div class="stamp" data-since="${c.at}">Live</div>` : ACTIVE.includes(o.status) ? '<div class="stamp">Waiting for courier GPS</div>' : ''}
   </div>`;
 }
@@ -317,10 +454,11 @@ setInterval(tick, 1000);
 
 // ---------------------------------------------------------------- chrome: sidebar, top bar, tab bar
 const NAV = [
-  { tab: 'home', href: '#/', label: 'Orders', icon: 'list' },
+  { tab: 'home', href: '#/', label: 'Home', icon: 'home' },
+  { tab: 'orders', href: '#/orders', label: 'Orders', icon: 'receipt' },
   { tab: 'deliver', href: '#/deliver', label: 'Deliver', icon: 'bike' },
   { tab: 'rewards', href: '#/rewards', label: 'Rewards', icon: 'trophy' },
-  { tab: 'profile', href: '#/profile', label: 'Profile', icon: 'user' },
+  { tab: 'profile', href: '#/profile', label: 'Account', icon: 'user' },
 ];
 function currentTab() {
   const h = location.hash;
@@ -328,6 +466,7 @@ function currentTab() {
   if (h.startsWith('#/rewards')) return 'rewards';
   if (h.startsWith('#/profile')) return 'profile';
   if (h.startsWith('#/new')) return 'new';
+  if (h.startsWith('#/order')) return 'orders';
   return 'home';
 }
 function renderChrome() {
@@ -346,9 +485,9 @@ function renderChrome() {
   $('#topbar').innerHTML = `
     <a href="#/" class="brand"><img src="/icon.svg" alt="" width="30" height="30">CaseDelivered</a>
     <span class="spacer"></span>${gpsChip()}
-    <a class="avatar" href="#/profile" aria-label="Profile">${esc(initials(me.name))}</a>`;
+    <a class="avatar" href="#/profile" aria-label="Account">${esc(initials(me.name))}</a>`;
   const t = (n) => `<a href="${n.href}" class="${tab === n.tab ? 'active' : ''}">${icon(n.icon)}<span>${n.label}</span></a>`;
-  $('#tabbar').innerHTML = `${t(NAV[0])}${t(NAV[1])}<a href="#/new" aria-label="New request"><span class="fab">${icon('plus')}</span></a>${t(NAV[2])}${t(NAV[3])}`;
+  $('#tabbar').innerHTML = `${t(NAV[0])}${t(NAV[1])}<a href="#/new" aria-label="New request"><span class="fab">${icon('plus')}</span></a>${t(NAV[2])}${t(NAV[4])}`;
 }
 
 // ---------------------------------------------------------------- router
@@ -356,6 +495,7 @@ const routes = [
   [/^#\/login$/, renderAuth],
   [/^#\/new$/, renderNew],
   [/^#\/order\/(\d+)$/, renderOrder],
+  [/^#\/orders$/, renderOrders],
   [/^#\/deliver$/, renderDeliver],
   [/^#\/rewards$/, renderRewards],
   [/^#\/profile$/, renderProfile],
@@ -381,6 +521,7 @@ async function router({ quiet = false } = {}) {
     view.innerHTML = `<div class="card pad"><p>${esc(err.message)}</p><a href="#/">Back to my orders</a></div>`;
   } finally {
     clearTimeout(slow);
+    hydrateMaps();
     if (!quiet) { view.classList.remove('fade-in'); void view.offsetWidth; view.classList.add('fade-in'); }
     tick();
   }
@@ -404,7 +545,7 @@ function connectEvents() {
   es.addEventListener('order', async (e) => {
     const { id } = JSON.parse(e.data);
     const h = location.hash;
-    if (h === `#/order/${id}` || ['#/', '', '#/deliver', '#/rewards'].includes(h)) await refresh();
+    if (h === `#/order/${id}` || ['#/', '', '#/orders', '#/deliver', '#/rewards'].includes(h)) await refresh();
     else toast(`Update on order #${id}`);
   });
   es.addEventListener('board', async () => {
@@ -416,7 +557,9 @@ function connectEvents() {
     if (state.order && state.order.id === d.orderId && location.hash === `#/order/${d.orderId}`) {
       state.order.courierLocation = d;
       const box = $('#mapBox');
-      if (box) box.innerHTML = orderMapHtml(state.order);
+      if (box) { box.innerHTML = orderMapHtml(state.order); hydrateMaps(); }
+      const e = $('#etaLine');
+      if (e) e.outerHTML = etaLine(state.order);
       tick();
     }
   });
@@ -488,46 +631,107 @@ function renderAuth() {
   draw();
 }
 
-// ---------------------------------------------------------------- home: my orders
+// ---------------------------------------------------------------- home: browse campus spots
+const FILTERS = [
+  ['all', 'All'], ['locker', 'Locker pickup'], ['coffee', 'Coffee'], ['late', 'Late night'], ['buy', 'Courier buys'],
+  ['North Campus', 'North'], ['Central Campus', 'Central'], ['Main Quad', 'Quad'], ['South Campus', 'South'],
+];
 async function renderHome() {
   const my = navSeq;
   const [orders, me] = await Promise.all([api('GET', '/api/orders'), api('GET', '/api/me')]);
   if (isStale(my)) return;
   state.me = me; renderChrome();
   syncTracking(orders);
-  const mine = orders.filter((o) => o.role === 'requester');
-  const jobs = orders.filter((o) => o.role === 'courier' && LIVE.includes(o.status));
-  const activeMine = mine.filter((o) => LIVE.includes(o.status));
-  const past = orders.filter((o) => !LIVE.includes(o.status)).slice(0, 12);
+  const { venues, zones } = state.campus;
+  const here = zoneOf(me.defaultZone);
+  const live = orders.filter((o) => LIVE.includes(o.status) && (o.role === 'requester' || o.role === 'courier'));
   const rep = me.reputation;
+  const h = new Date().getHours();
+  const greet = h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  const list = venues.map((v) => ({ v, min: here ? walkMins(v, here) : null })).sort((a, b) => (a.min ?? 99) - (b.min ?? 99));
 
   view.innerHTML = `
-    <div class="page-head"><div><h1>Hi ${esc(me.name.split(' ')[0])}</h1>
-      <div>${levelPill(rep.level)} <span class="small">${rep.points} points${rep.strikes ? ` · ${rep.strikes} strike${rep.strikes > 1 ? 's' : ''}` : ''}</span></div></div></div>
+    <div class="home-top">
+      <label class="addr">${icon('pin')}<span><span class="small">Deliver to</span><strong>${esc(here?.name || 'Choose your area')}${me.defaultBuilding ? ` · ${esc(me.defaultBuilding)}` : ''}</strong></span>${icon('down')}
+        <select id="addrZone" aria-label="Deliver to">${here ? '' : '<option value="">Choose…</option>'}${zones.map((z) => `<option value="${z.id}" ${z.id === here?.id ? 'selected' : ''}>${esc(z.name)}</option>`).join('')}</select></label>
+      <a class="pts" href="#/rewards">${levelPill(rep.level)}<strong>${rep.points}</strong> pts</a>
+    </div>
+    <h1 class="greet">${greet}, ${esc(me.name.split(' ')[0])}</h1>
     ${rep.standing !== 'good' ? standingNotice(rep) : ''}
-    <div class="cols" style="margin-top:16px">
-      <div>
-        <div class="card hero">
-          <svg class="art" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.2">${P.bag}</svg>
-          <h1>Ordered on Transact?</h1>
-          <p>Skip the walk to the locker. Post your order and a student on duty brings it to your door.</p>
-          <a class="btn btn-white" href="#/new">${icon('plus')} New delivery request</a>
-        </div>
-        <h2 class="section">Your requests <span class="count">${activeMine.length}</span></h2>
-        <div class="card list">${activeMine.length ? activeMine.map(orderItem).join('') : `<div class="empty">${icon('bag')}<br>No active requests.<br><a href="#/new">Request a delivery</a></div>`}</div>
-        ${past.length ? `<h2 class="section">History</h2><div class="card list">${past.map(orderItem).join('')}</div>` : ''}
-      </div>
-      <div>
-        ${jobs.length ? `<h2 class="section" style="margin-top:0">You're delivering <span class="count">${jobs.length}</span></h2><div class="card list">${jobs.map(orderItem).join('')}</div>` : ''}
-        <h2 class="section" ${jobs.length ? '' : 'style="margin-top:0"'}>How it works</h2>
-        <div class="card steps">
-          <div><span><strong>Order in Transact</strong><span class="small">Pay with your meal plan, CaseCash or card, like always.</span></span></div>
-          <div><span><strong>Post it here</strong><span class="small">Add the order number and a screenshot of the receipt QR. Only your courier sees it.</span></span></div>
-          <div><span><strong>Tap "Ready" when Transact says Ready</strong><span class="small">At peak times lockers clear uncollected food after 15 minutes, so couriers see a countdown.</span></span></div>
-          <div><span><strong>Meet and read your PIN</strong><span class="small">Then rate each other and send the courier their fee.</span></span></div>
-        </div>
-      </div>
+    ${live.map(liveBanner).join('')}
+    <div class="search">${icon('search')}<input id="q" type="search" placeholder="Search The Den, Tink, coffee…" autocomplete="off" aria-label="Search places"></div>
+    <div class="filters" id="filters">${FILTERS.map(([k, l], i) => `<button class="chip ${i ? '' : 'on'}" data-f="${esc(k)}">${l}</button>`).join('')}</div>
+    <h2 class="section">${here ? 'Closest to you' : 'Places on campus'}</h2>
+    <div class="venues" id="venues">${list.map(({ v, min }) => venueCard(v, min)).join('')}</div>
+    <div class="empty" id="noVenues" hidden>Nothing matches.<br><a href="#/new">Request something from somewhere else</a></div>
+    <h2 class="section">How it works</h2>
+    <div class="how">
+      <div><span class="n">1</span><strong>Order in Transact</strong><span class="small">Pay with your meal plan, CaseCash or card, like always.</span></div>
+      <div><span class="n">2</span><strong>Post it here</strong><span class="small">Add the order number and the receipt QR. Only your courier sees it.</span></div>
+      <div><span class="n">3</span><strong>Tap Ready when it's ready</strong><span class="small">Lockers clear food after 15 minutes at peak, so couriers get a countdown.</span></div>
+      <div><span class="n">4</span><strong>Read out your PIN</strong><span class="small">Then rate each other and send the courier their fee.</span></div>
     </div>`;
+
+  $('#addrZone').addEventListener('change', async (e) => {
+    try { state.me = await api('PATCH', '/api/me', { defaultZone: e.target.value }); await refresh(); } catch (err) { toast(err.message, 'err'); }
+  });
+  $$('#venues .venue').forEach((a) => a.addEventListener('click', () => { state.draft = null; state.startVenue = a.dataset.venue; }));
+  let filter = 'all';
+  const apply = () => {
+    const q = $('#q').value.trim().toLowerCase();
+    let shown = 0;
+    for (const el of $$('#venues .venue')) {
+      const ok = (filter === 'all' || el.dataset.area === filter || el.dataset.flags.split(' ').includes(filter)) && (!q || el.dataset.search.includes(q));
+      el.hidden = !ok; shown += ok;
+    }
+    $('#noVenues').hidden = shown > 0;
+  };
+  $('#q').addEventListener('input', apply);
+  $$('#filters .chip').forEach((b) => b.addEventListener('click', () => {
+    filter = b.dataset.f;
+    $$('#filters .chip').forEach((x) => x.classList.toggle('on', x === b));
+    apply();
+  }));
+}
+
+function venueCard(v, min) {
+  const flags = [v.pickup === 'locker' && 'locker', v.kind === 'coffee' && 'coffee', v.note && 'late', !v.mobileOrder && 'buy'].filter(Boolean);
+  const tag = v.pickup === 'locker' ? 'Locker' : !v.mobileOrder ? 'Courier buys' : v.note ? 'Late night' : '';
+  return `<a class="venue" href="#/new" data-venue="${v.id}" data-area="${esc(v.area)}" data-flags="${flags.join(' ')}"
+      data-search="${esc(`${v.name} ${v.area} ${v.building || ''} ${v.kind || ''}`.toLowerCase())}">
+    <div class="cover" style="--c:${AREA_COLORS[v.area] || '#64748b'}"><span class="emoji" aria-hidden="true">${KIND[v.kind] || '🍽️'}</span>${tag ? `<span class="tag">${tag}</span>` : ''}</div>
+    <div class="vname">${esc(v.name)}</div>
+    <div class="small">${min ? `${min} min walk · ` : ''}${money(suggestFee(min ?? 8))} delivery</div>
+  </a>`;
+}
+
+/** The "your order is on its way" strip on Home and the courier board. */
+function liveBanner(o) {
+  const [k] = headline(o);
+  const mins = eta(o);
+  return `<a class="live-banner" href="#/order/${o.id}">
+    ${venueBadge(o.venueId, o.venueName)}
+    <div class="main"><div class="small">${o.role === 'courier' ? 'You\'re delivering' : 'Your order'} · ${esc(o.venueName)} → ${esc(o.zoneName)}</div>
+      <strong>${esc(k)}${mins ? ` · ${mins} min` : ''}</strong>${segbar(o)}</div>
+    ${icon('chev')}
+  </a>`;
+}
+
+// ---------------------------------------------------------------- orders
+async function renderOrders() {
+  const my = navSeq;
+  const orders = await api('GET', '/api/orders');
+  if (isStale(my)) return;
+  syncTracking(orders);
+  const mine = orders.filter((o) => o.role === 'requester' && LIVE.includes(o.status));
+  const jobs = orders.filter((o) => o.role === 'courier' && LIVE.includes(o.status));
+  const past = orders.filter((o) => !LIVE.includes(o.status)).slice(0, 20);
+  view.innerHTML = `
+    <div class="page-head"><div><h1>Orders</h1></div><a class="btn btn-accent btn-small" href="#/new">${icon('plus')} New request</a></div>
+    ${jobs.length ? `<h2 class="section">You're delivering <span class="count">${jobs.length}</span></h2><div class="card list">${jobs.map(orderItem).join('')}</div>` : ''}
+    <h2 class="section">In progress <span class="count">${mine.length}</span></h2>
+    <div class="card list">${mine.length ? mine.map(orderItem).join('') : `<div class="empty">${icon('bag')}<br>Nothing on the way.<br><a href="#/">Find something to eat</a></div>`}</div>
+    ${past.length ? `<h2 class="section">Past orders</h2><div class="card list">${past.map(orderItem).join('')}</div>` : ''}`;
 }
 
 function standingNotice(rep) {
@@ -554,8 +758,10 @@ async function renderNew() {
   const { venues, zones } = state.campus;
   const me = state.me;
   const moVenues = venues.filter((v) => v.mobileOrder);
+  const start = venueOf(state.startVenue) || venueOf('den');
+  state.startVenue = null;
   const d = state.draft || (state.draft = {
-    source: 'mobile_order', venueId: 'den', moPickup: 'locker', dropoffZone: me.defaultZone || zones[0].id,
+    source: start.mobileOrder ? 'mobile_order' : 'courier_buys', venueId: start.id, moPickup: start.pickup, dropoffZone: me.defaultZone || zones[0].id,
     dropoffBuilding: me.defaultBuilding || '', feeCents: null, receiptImage: null, qr: null,
   });
 
@@ -640,7 +846,9 @@ async function renderNew() {
           </div>
         </div>
       </div>
-    </form>`;
+    </form>
+    <div class="checkout-bar"><div><span class="small">You pay the courier</span><strong id="barTotal">$0.00</strong></div>
+      <button class="btn btn-accent" type="submit" form="newForm">Post request</button></div>`;
 
   const val = (id) => $('#' + id)?.value;
   const save = () => {
@@ -658,7 +866,6 @@ async function renderNew() {
   const summary = () => {
     const v = venueOf(val('venueId'));
     const z = zones.find((x) => x.id === val('dropoffZone'));
-    $('#summaryMap').innerHTML = `<div class="map">${campusMap({ venue: v, zone: z, width: 560, height: 320 })}</div>`;
     const fee = Math.round(Number($('#fee').value || 0) * 100);
     const food = d.source === 'courier_buys' ? Math.round(Number($('#estCost')?.value || 0) * 100) : 0;
     $('#summaryRows').innerHTML = `
@@ -668,6 +875,11 @@ async function renderNew() {
       <div><span class="label">Courier fee</span><span class="value fee">${money(fee)}</span></div>
       ${food ? `<div><span class="label">Food (pay back)</span><span class="value">~${money(food)}</span></div>` : ''}
       <div><span class="label"><strong>You pay the courier</strong></span><span class="value"><strong>${money(fee + food)}</strong></span></div>`;
+    $('#barTotal').textContent = money(fee + food);
+  };
+  const drawMap = () => {
+    $('#summaryMap').innerHTML = `<div class="map">${mapSlot('new', { venue: venueOf(val('venueId')), zone: zoneOf(val('dropoffZone')), width: 560, height: 320 })}</div>`;
+    hydrateMaps();
   };
 
   $$('.seg button').forEach((b) => b.addEventListener('click', () => {
@@ -723,6 +935,7 @@ async function renderNew() {
       if (d.feeCents == null) fee.value = (q.suggestedFeeCents / 100).toFixed(2);
     } catch { $('#quote').textContent = ''; }
     syncChips();
+    drawMap();
   }
   updateQuote();
 
@@ -797,21 +1010,22 @@ async function renderOrder(id) {
     : '';
 
   view.innerHTML = `
-    <div class="cols">
-      <div>
-        <div class="card">
-          <div class="status-head"><div class="k">${esc(kicker)}</div><div class="t">${esc(title)}</div></div>
-          ${['cancelled', 'no_show'].includes(o.status) ? '<div style="height:14px"></div>' : tracker(o)}
-          <div id="mapBox">${orderMapHtml(o)}</div>
-          <div class="pad stack" id="actionsBox">${readyNotice}</div>
+    <div class="track">
+      <div class="track-map" id="mapBox">${orderMapHtml(o)}</div>
+      <div class="sheet">
+        <div class="track-head">
+          <div class="k">${esc(kicker)}</div>
+          <div class="t">${esc(title)}</div>
+          ${etaLine(o)}
+          ${segbar(o)}
+          ${['cancelled', 'no_show'].includes(o.status) ? '' : `<div class="seg-labels">${STEPS.map((st) => `<span>${st.label}</span>`).join('')}</div>`}
         </div>
+        <div class="stack" id="actionsBox">${readyNotice}</div>
+        ${other ? personCard(other, isReq, o) : ''}
         ${isCour && live ? pickupBox(o) : ''}
-      </div>
-      <div>
-        ${other ? personCard(other, isReq) : ''}
-        <h2 class="section" ${other ? '' : 'style="margin-top:0"'}>Details</h2>
+        <h2 class="section">Order details</h2>
         <div class="card rows">${infoRows.map(([ic, k, v]) => `<div><span class="ico">${icon(ic)}</span><span class="label">${k}</span><span class="value">${v}</span></div>`).join('')}</div>
-        ${o.messages && o.courier ? `<h2 class="section">Chat</h2>
+        ${o.messages && o.courier ? `<h2 class="section" id="chatHead">Chat</h2>
           <div class="card"><div class="chat" id="chat">${o.messages.length ? o.messages.map((m) => `<div class="msg ${m.system ? 'sys' : m.userId === state.me.id ? 'mine' : ''}">${esc(m.body)}<div class="t">${timeOf(m.createdAt)}</div></div>`).join('') : '<div class="small center">Say hi.</div>'}</div>
           ${LIVE.includes(o.status) || o.status === 'delivered' ? '<form class="chat-form" id="chatForm"><input id="chatInput" placeholder="Message" autocomplete="off" maxlength="500"><button class="btn btn-small">Send</button></form>' : ''}</div>` : ''}
         ${o.status === 'delivered' && (isReq || isCour) ? rateBox(o) : ''}
@@ -819,6 +1033,7 @@ async function renderOrder(id) {
       </div>
     </div>`;
 
+  $('[data-goto-chat]')?.addEventListener('click', () => { $('#chatHead')?.scrollIntoView({ behavior: 'smooth' }); setTimeout(() => $('#chatInput')?.focus(), 350); });
   const chat = $('#chat');
   if (chat) chat.scrollTop = chat.scrollHeight;
   $('#chatForm')?.addEventListener('submit', async (e) => {
@@ -904,22 +1119,37 @@ async function renderOrder(id) {
   }
 }
 
-function personCard(p, isReq) {
+function etaLine(o) {
+  const mins = eta(o);
+  if (!mins) return '<div class="eta" id="etaLine" hidden></div>';
+  const text = o.role === 'courier'
+    ? `About <strong>${mins} min</strong> ${o.status === 'accepted' ? 'to pick up and deliver' : 'to the drop-off'}`
+    : `Arriving in about <strong>${mins} min</strong> · around ${clockIn(mins)}`;
+  return `<div class="eta" id="etaLine">${text}</div>`;
+}
+
+function personCard(p, isReq, o) {
   const reliability = isReq ? p.courierReliability : p.requesterReliability;
-  return `<h2 class="section" style="margin-top:0">${isReq ? 'Your courier' : 'Requester'}</h2>
-    <div class="card rows">
-      <div><span class="avatar">${esc(initials(p.name))}</span>
-        <span class="label"><strong style="color:var(--ink)">${esc(p.name)}</strong> ${levelPill(p.level)}<br>
-          <span class="small">${ratingText(p.rating)} · ${p.deliveries} deliveries${reliability != null ? ` · ${reliability}% reliable` : ''}${isReq ? ` · ${esc(p.vehicle)}` : ''}</span></span>
-        ${p.phone ? `<a class="btn btn-small btn-light" href="tel:${esc(p.phone)}">${icon('phone')} Call</a>` : ''}</div>
-      ${p.standing && p.standing !== 'good' ? `<div><span class="badge red">${icon('alert')} Recent strikes</span><span class="small">Cancelled or didn't show up recently.</span></div>` : ''}
-      ${isReq && p.payHandle ? `<div><span class="label">Send the fee to</span><span class="value">${esc(p.payHandle)}</span></div>` : ''}
-    </div>`;
+  const canChat = o.messages && o.courier && (LIVE.includes(o.status) || o.status === 'delivered');
+  return `<div class="card person-card">
+    <div class="person">
+      <span class="avatar lg">${esc(initials(p.name))}</span>
+      <div class="who"><div class="small">${isReq ? 'Your courier' : 'Delivering to'}</div>
+        <strong>${esc(p.name)}</strong> ${levelPill(p.level)}
+        <div class="small">${ratingText(p.rating)} · ${p.deliveries} deliveries${reliability != null ? ` · ${reliability}% reliable` : ''}${isReq && p.vehicle ? ` · ${esc(p.vehicle)}` : ''}</div></div>
+      <div class="person-actions">
+        ${canChat ? `<button class="round" data-goto-chat aria-label="Message">${icon('chat')}</button>` : ''}
+        ${p.phone ? `<a class="round" href="tel:${esc(p.phone)}" aria-label="Call">${icon('phone')}</a>` : ''}
+      </div>
+    </div>
+    ${p.standing && p.standing !== 'good' ? `<div class="person-note"><span class="badge red">${icon('alert')} Recent strikes</span><span class="small">Cancelled or didn't show up recently.</span></div>` : ''}
+    ${isReq && p.payHandle ? `<div class="person-note"><span class="small">Send the fee to</span><strong>${esc(p.payHandle)}</strong></div>` : ''}
+  </div>`;
 }
 
 function pickupBox(o) {
   if (o.source === 'mobile_order') {
-    return `<h2 class="section">Pickup</h2><div class="card pad"><div class="pickup-box">
+    return `<h2 class="section">Pickup details</h2><div class="card pad"><div class="pickup-box">
       <strong>${esc(o.venueName)}</strong> · Order <strong>#${esc(o.moOrderNumber)}</strong><br>
       ${o.moPickup === 'locker' ? 'Locker pickup: scan this QR at the locker screen.' : 'Counter pickup: give the order number and the name on the order.'}
       ${o.pickupCode ? `<br>Locker / name: <strong>${esc(o.pickupCode)}</strong>` : ''}
@@ -958,30 +1188,42 @@ async function renderDeliver() {
   const restricted = me.reputation.standing === 'restricted';
   const full = board.active >= board.maxActive || restricted;
   const hereZone = zones.find((z) => z.id === (board.dutyZone || me.defaultZone));
-  const clusters = Object.entries(byVenue).map(([id, list]) => ({ venue: venueOf(id), count: list.length })).filter((c) => c.venue);
+  const byPlace = {};
+  for (const j of board.jobs) {
+    const v = venueOf(j.venueId);
+    if (!v) continue;
+    const c = (byPlace[`${v.lat},${v.lng}`] ||= { venue: { lat: v.lat, lng: v.lng, name: v.building || v.name }, count: 0 });
+    c.count += 1;
+  }
+  const clusters = Object.values(byPlace);
 
+  const rel = me.reputation.courierReliability;
   view.innerHTML = `
     <div class="page-head"><div><h1>Deliver</h1><p class="sub" style="margin:0">Earn fees and points between classes.</p></div></div>
     ${me.reputation.standing !== 'good' ? standingNotice(me.reputation) : ''}
     <div class="cols" style="margin-top:16px">
       <div>
-        <div class="card pad">
-          <div style="display:flex;align-items:center;gap:14px">
-            <div style="flex:1"><h3>${board.onDuty ? "You're on duty" : 'Off duty'}</h3>
-              <div class="small">${board.onDuty ? 'You get alerts when someone posts a request.' : 'Go on duty to get alerts for new requests.'}</div></div>
-            <label class="switch" aria-label="On duty"><input type="checkbox" id="dutyToggle" ${board.onDuty ? 'checked' : ''}><span></span></label>
+        <div class="card duty ${board.onDuty ? 'on' : ''}">
+          <div class="duty-top">
+            <div><div class="k">${board.onDuty ? '● On duty' : 'Off duty'}</div>
+              <div class="t">${board.onDuty ? 'Watching for requests' : 'Ready to earn?'}</div></div>
+            <button class="btn ${board.onDuty ? 'btn-light' : 'btn-green'}" id="dutyBtn">${board.onDuty ? 'Go off duty' : 'Go on duty'}</button>
           </div>
-          <label for="dutyZone">I'm near</label>
-          <select id="dutyZone">${zones.map((z) => `<option value="${z.id}" ${z.id === hereZone?.id ? 'selected' : ''}>${esc(z.name)}</option>`).join('')}</select>
-          <div class="hint">While you have a delivery, your location is shared with that requester and checked at pickup and drop-off.</div>
+          <label class="near"><span>Near</span><select id="dutyZone">${zones.map((z) => `<option value="${z.id}" ${z.id === hereZone?.id ? 'selected' : ''}>${esc(z.name)}</option>`).join('')}</select></label>
+          <div class="earn">
+            <div><strong>${money(me.stats.earnedCents)}</strong><span>Earned</span></div>
+            <div><strong>${me.stats.delivered}</strong><span>Deliveries</span></div>
+            <div><strong>${me.rating.avg ?? '–'}</strong><span>Rating</span></div>
+            <div><strong>${rel != null ? rel + '%' : '–'}</strong><span>Reliable</span></div>
+          </div>
         </div>
-        ${myJobs.length ? `<h2 class="section">Your deliveries <span class="count">${board.active}/${board.maxActive}</span></h2><div class="card list">${myJobs.map(orderItem).join('')}</div>` : ''}
+        ${myJobs.length ? `<h2 class="section">Your deliveries <span class="count">${board.active}/${board.maxActive}</span></h2>${myJobs.map(liveBanner).join('')}` : ''}
         <h2 class="section">Open requests <span class="count">${board.jobs.length}</span></h2>
-        <div class="card list">${board.jobs.length ? board.jobs.map((j) => jobItem(j, myVenues, byVenue, full)).join('') : `<div class="empty">${icon('bike')}<br>No open requests right now.<br>Stay on duty and we'll ping you.</div>`}</div>
-        <p class="small center">Best paying per minute of walking first, from where you are.</p>
+        ${board.jobs.length ? `<div class="offers">${board.jobs.map((j) => jobItem(j, myVenues, byVenue, full)).join('')}</div>` : `<div class="card"><div class="empty">${icon('bike')}<br>No open requests right now.<br>${board.onDuty ? "You're on duty: we'll ping you." : 'Go on duty to get pinged.'}</div></div>`}
+        <p class="small center">Best pay per minute of walking first, from where you are.</p>
       </div>
       <div class="sticky">
-        <div class="card"><div class="map">${campusMap({ jobs: clusters, me: geo.status === 'on' ? geo.last : null, height: 420 })}
+        <div class="card"><div class="map board-map">${mapSlot('board', { jobs: clusters, me: geo.status === 'on' ? geo.last : null, height: 420 })}
           <div class="legend"><span><i style="background:var(--accent)"></i>Open requests by pickup</span>${geo.status === 'on' ? '<span><i style="background:#2b7bc0"></i>You</span>' : ''}</div></div>
           <div class="pad"><h3>Courier rules</h3>
             <div class="small" style="line-height:1.6">+10 per delivery, +3 if within 30 min of accepting, +3 per 5-star rating.<br>
@@ -992,15 +1234,14 @@ async function renderDeliver() {
       </div>
     </div>`;
 
-  const toggle = $('#dutyToggle');
   const zoneSel = $('#dutyZone');
-  const setDuty = async () => {
-    state.me = await api('POST', '/api/duty', { on: toggle.checked, zone: zoneSel.value });
-    if (toggle.checked && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  const setDuty = async (on) => {
+    state.me = await api('POST', '/api/duty', { on, zone: zoneSel.value });
+    if (on && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
     await refresh();
   };
-  toggle.addEventListener('change', () => setDuty().catch((e) => toast(e.message, 'err')));
-  zoneSel.addEventListener('change', () => setDuty().catch((e) => toast(e.message, 'err')));
+  act($('#dutyBtn'), () => setDuty(!board.onDuty));
+  zoneSel.addEventListener('change', () => setDuty(board.onDuty).catch((e) => toast(e.message, 'err')));
 
   $$('[data-accept]').forEach((b) => act(b, async () => {
     const o = await api('POST', `/api/orders/${b.dataset.accept}/accept`);
@@ -1014,24 +1255,27 @@ function jobItem(j, myVenues, byVenue, full) {
   const sameRun = myVenues.has(j.venueId);
   const cluster = byVenue[j.venueId].length;
   const r = j.requester || {};
-  return `<div class="item">
-    ${venueBadge(j.venueId, j.venueName)}
-    <div class="main">
-      <div class="route" style="justify-content:space-between"><span>${esc(j.venueName)} <span class="arrow">→</span> ${esc(j.zoneName)}</span><span class="fee fee-big">${money(j.feeCents)}</span></div>
-      <div class="small">${esc(r.name || '')} ${levelPill(r.level)} · ${r.requesterReliability != null ? `${r.requesterReliability}% reliable` : 'new customer'} · ${ago(j.createdAt)}${j.deliverBy ? ` · by ${esc(j.deliverBy)}` : ''}</div>
-      <div class="badges">
-        ${j.source === 'mobile_order' ? `<span class="badge plain">${icon('qr')} ${j.moPickup === 'locker' ? 'Locker' : 'Counter'}</span>` : `<span class="badge orange">${icon('cart')} Buy ~${money(j.estCostCents)}</span>`}
-        ${j.source === 'mobile_order' ? (j.moReady ? '<span class="badge green">Ready now</span>' : '<span class="badge plain">Preparing</span>') : ''}
-        ${lockerChip(j)}
-        ${j.totalMin ? `<span class="badge plain">${icon('clock')} ~${j.totalMin} min</span>` : ''}
-        ${sameRun ? '<span class="badge green">Same pickup as your job</span>' : cluster > 1 ? `<span class="badge">${cluster} from here</span>` : ''}
-        ${r.standing && r.standing !== 'good' ? `<span class="badge red">${icon('alert')} Recent strikes</span>` : ''}
-      </div>
-      ${j.items ? `<div class="small" style="margin-top:8px">${esc(j.items)}</div>` : ''}
-      <div class="job-actions">
-        <button class="btn btn-small btn-accent" data-accept="${j.id}" ${full ? 'disabled' : ''}>Accept</button>
-        <a class="btn btn-small btn-light" href="#/order/${j.id}">Details</a>
-      </div>
+  return `<div class="offer">
+    <div class="offer-top">
+      <div><div class="offer-fee">${money(j.feeCents)}</div>
+        <div class="small">${j.totalMin ? `~${j.totalMin} min · ${money(Math.round(j.feeCents / j.totalMin))}/min` : ago(j.createdAt)}</div></div>
+      ${venueBadge(j.venueId, j.venueName)}
+    </div>
+    <div class="route-v">
+      <div><i class="dot"></i><span><strong>${esc(j.venueName)}</strong><span class="small">${j.toPickupMin != null ? `${j.toPickupMin} min from you · ` : ''}${j.source === 'mobile_order' ? (j.moPickup === 'locker' ? 'locker' : 'counter') : 'buy it there'}</span></span></div>
+      <div><i class="dot drop"></i><span><strong>${esc(j.zoneName)}</strong><span class="small">${j.walkMin ? `${j.walkMin} min walk after pickup` : ''}${j.deliverBy ? ` · by ${esc(j.deliverBy)}` : ''}</span></span></div>
+    </div>
+    <div class="badges">
+      ${j.source === 'mobile_order' ? (j.moReady ? '<span class="badge green">Ready now</span>' : '<span class="badge plain">Preparing</span>') : `<span class="badge orange">${icon('cart')} Buy ~${money(j.estCostCents)}</span>`}
+      ${lockerChip(j)}
+      ${sameRun ? '<span class="badge green">Same pickup as your job</span>' : cluster > 1 ? `<span class="badge">${cluster} from here</span>` : ''}
+      ${r.standing && r.standing !== 'good' ? `<span class="badge red">${icon('alert')} Recent strikes</span>` : ''}
+    </div>
+    <div class="small" style="margin-top:10px">${esc(r.name || '')} ${levelPill(r.level)} · ${r.requesterReliability != null ? `${r.requesterReliability}% reliable` : 'new customer'} · posted ${ago(j.createdAt)}</div>
+    ${j.items ? `<div class="small items">${esc(j.items)}</div>` : ''}
+    <div class="job-actions">
+      <button class="btn btn-accent" data-accept="${j.id}" ${full ? 'disabled' : ''}>Accept ${money(j.feeCents)}</button>
+      <a class="btn btn-light" href="#/order/${j.id}">Details</a>
     </div>
   </div>`;
 }

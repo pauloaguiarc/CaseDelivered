@@ -33,7 +33,7 @@ async function signup(c, name, email) {
 }
 
 // Approximate campus points (match server/campus.js).
-const AT = { den: { lat: 41.5136, lng: -81.6056 }, nrv: { lat: 41.5138, lng: -81.6060 }, ksl: { lat: 41.5072, lng: -81.6096 },
+const AT = { den: { lat: 41.5120, lng: -81.6061 }, nrv: { lat: 41.5143, lng: -81.6060 }, ksl: { lat: 41.5074, lng: -81.6095 },
   quad: { lat: 41.5030, lng: -81.6080 }, downtown: { lat: 41.4993, lng: -81.6944 } };
 const goTo = (c, place) => c('POST', '/api/location', { ...AT[place], accuracy: 15 });
 

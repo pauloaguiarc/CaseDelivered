@@ -14,6 +14,22 @@ npm start
 
 Open http://localhost:3000. Set `PORT` to use another port.
 
+### Test both sides on one computer
+
+1. Start it as a courier who doesn't need GPS. From home you are kilometres from The Den, so the pickup check would refuse you:
+   ```powershell
+   $env:REQUIRE_COURIER_LOCATION="0"; npm start
+   ```
+2. Open http://localhost:3000 in a normal window and log in as `alex.demo@case.edu` (the customer).
+3. Open a **private/incognito window** (or another browser) and log in as `sam.demo@case.edu` (the courier). Each window keeps its own login.
+4. As Alex: tap a place on Home, fill in an order number (any digits work), post the request.
+5. As Sam: Deliver → Go on duty → Accept. Alex's screen updates live.
+6. As Sam: "I've picked it up", then enter the 4-digit PIN shown on Alex's screen. Both of you can rate and see the points on Rewards.
+
+`npm run dev` does the same but restarts the server when you edit a file. To start over, stop the server and delete the `data` folder.
+
+On a phone on the same Wi-Fi you can open `http://<your computer's IP>:3000` to see the phone layout, but location needs HTTPS (see "Phone and computer" below).
+
 ```powershell
 npm test
 ```
@@ -37,6 +53,8 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
 | `ALLOWED_EMAIL_DOMAINS` | `case.edu` | Who can sign up (comma-separated) |
+| `GOOGLE_MAPS_API_KEY` | none | Shows Google Maps of campus. Without it the app draws its own simple campus map |
+| `GOOGLE_MAPS_MAP_ID` | `DEMO_MAP_ID` | Google map style ID. Google's demo ID is fine for testing; create your own for a launch |
 | `HIDE_SIGNUP_CODES` | off | Set to `1` once an email provider sends the codes. Until then the code is shown on the sign-up screen, or nobody could sign up |
 | `REQUIRE_COURIER_LOCATION` | on | Set to `0` to let couriers pick up and arrive without sharing GPS (for testing on a computer without location) |
 | `NO_SHOW_MINUTES` | `10` | How long a courier waits at the drop-off before they can report a no-show |
@@ -56,9 +74,27 @@ Delete `data/casedelivered.db` to start over. Set `SEED_DEMO=0` to skip the demo
 - use a paid instance with a **persistent disk** mounted at, say, `/var/data`, and set `DB_FILE=/var/data/casedelivered.db`, or
 - move the data to Postgres (Render has a free Postgres tier). That needs a database rewrite in `server/db.js`.
 
+## Google Maps
+
+The maps (order tracking, the courier board and the new-request summary) use Google Maps when `GOOGLE_MAPS_API_KEY` is set, limited to the campus area, with pins for pickup, drop-off, open requests and the courier's live position. Without a key, or if Google refuses the key, the app falls back to its own schematic map, so nothing breaks.
+
+Getting a key (Google requires a billing account, but there is a free monthly allowance of map loads; a student test stays well inside it, but check Google's current pricing and set a budget alert):
+
+1. Go to the Google Cloud console and create a project.
+2. **APIs & Services → Library**: enable **Maps JavaScript API**.
+3. **APIs & Services → Credentials → Create credentials → API key**.
+4. Restrict the key, because it is visible in the page:
+   - Application restrictions: **Websites**, add `http://localhost:3000/*` and `https://YOUR-APP.onrender.com/*`.
+   - API restrictions: **Maps JavaScript API** only.
+5. Use it:
+   - On your computer: `$env:GOOGLE_MAPS_API_KEY="your-key"; npm start`
+   - On Render: **Environment → Add environment variable** `GOOGLE_MAPS_API_KEY`, then redeploy.
+
+The app keeps each map open while you stay on a screen, so live courier updates move the pin without loading a new map.
+
 ## Phone and computer
 
-It is one web app with two layouts:
+It is one web app with two layouts, styled after the big delivery apps: a Home screen to browse campus spots (search, filters, walking time and suggested fee from your dorm), a live order banner, a map-first tracking screen with an ETA, and an earnings-style courier screen.
 
 - **Phone:** bottom tab bar with a big **+** button. It is installable: "Add to Home Screen" on iPhone, "Install app" on Android, which then opens full screen like a native app.
 - **Computer (900 px and wider):** sidebar navigation and two-column screens. The order page shows the map and actions next to the details and chat; the courier board shows the job map next to the list. It can be installed from Chrome or Edge too.
@@ -105,7 +141,7 @@ Privacy limits:
 - The trail is deleted after 7 days.
 - Requesters are never tracked.
 
-The campus coordinates in `server/campus.js` are area-level approximations, so the distance limit is deliberately generous. Correct them on site before tightening it.
+The building positions in `server/campus.js` come from OpenStreetMap. Two venues are marked `unverified` (Knight Bytes, Spartie Mart): check where they are before relying on their pickup check. Drop-off areas are one central point per residence area, which is why the distance limit stays generous.
 
 ## Reputation: points and strikes
 
@@ -177,13 +213,14 @@ The early data in this app is the pitch: requests per week, average walking time
 6. **In-app payments** (for example Stripe Connect), with the fee held until the PIN handoff. Needs a business entity and tax handling.
 7. **Push notifications** (Web Push) so on-duty couriers get alerts with the app closed. Currently alerts only reach an open tab.
 8. **An admin screen** for reports, strikes and appeals.
-9. **A real map layer** (OpenStreetMap tiles) in place of the schematic map, once the coordinates are corrected.
+9. **Walking directions** on the tracking map (Google's Routes API) in place of the straight dashed line.
+10. **Photos of each place** on Home in place of the emoji covers.
 
 ## Before a real launch
 
 - **Rules:** ask Student Activities or Dining whether a paid student delivery service is allowed, and whether couriers may enter other residence halls. The app defaults to lobby meetups.
 - **Money:** fees are paid off-platform to each person's Venmo or Zelle handle. Never move meal plan or CaseCash funds between students.
-- **Campus data:** correct the venue list and coordinates in `server/campus.js`.
+- **Campus data:** confirm the venue list and the two unverified venue locations in `server/campus.js`.
 - **Hosting:** HTTPS is required (location, installing, `Secure` cookies). Back up the SQLite file, or move to Postgres when it outgrows one server.
 
 ## Project layout
